@@ -46,6 +46,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+import utils.transport
+import utils.session
 # ---------------------------------------------------------------------------
 # Repository layout
 # ---------------------------------------------------------------------------
