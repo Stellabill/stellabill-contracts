@@ -124,6 +124,196 @@ fn set_operator_contract_address_rejected() {
         result == Err(Ok(Error::InvalidInput)),
         "setting contract as operator should return InvalidInput"
     );
+    assert_eq!(
+        te.client.get_operator(),
+        None,
+        "rejected set_operator must not store the contract address"
+    );
+}
+
+#[test]
+fn set_operator_contract_address_rejected_preserves_existing_operator() {
+    let te = TestEnv::default();
+    let operator = Address::generate(&te.env);
+    let contract_addr = te.client.address.clone();
+
+    te.client.set_operator(&te.admin, &operator);
+    te.env.ledger().with_mut(|li| {
+        li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
+    });
+
+    let result = te.client.try_set_operator(&te.admin, &contract_addr);
+    assert_eq!(result, Err(Ok(Error::InvalidInput)));
+    assert_eq!(
+        te.client.get_operator(),
+        Some(operator),
+        "existing operator must be preserved after a rejected set_operator"
+    );
+}
+
+#[test]
+fn set_operator_same_operator_twice_within_cooldown_rejected() {
+    let te = TestEnv::default();
+    let operator = Address::generate(&te.env);
+    let start = 20_000u64;
+
+    te.env.ledger().with_mut(|li| li.timestamp = start);
+    te.client.set_operator(&te.admin, &operator);
+
+    // One second short of the cooldown window.
+    te.env.ledger().with_mut(|li| {
+        li.timestamp = start + crate::admin::CONFIG_COOLDOWN_SECS - 1
+    });
+    let result = te.client.try_set_operator(&te.admin, &operator);
+    assert_eq!(result, Err(Ok(Error::CooldownActive)));
+    assert_eq!(te.client.get_operator(), Some(operator));
+}
+
+#[test]
+fn set_operator_same_operator_twice_at_exact_cooldown_boundary_allowed() {
+    let te = TestEnv::default();
+    let operator = Address::generate(&te.env);
+    let start = 30_000u64;
+
+    te.env.ledger().with_mut(|li| li.timestamp = start);
+    te.client.set_operator(&te.admin, &operator);
+
+    te.env.ledger().with_mut(|li| {
+        li.timestamp = start + crate::admin::CONFIG_COOLDOWN_SECS
+    });
+    te.client.set_operator(&te.admin, &operator);
+    assert_eq!(te.client.get_operator(), Some(operator));
+}
+
+#[test]
+fn set_operator_replacement_within_cooldown_rejected_and_preserves_previous() {
+    let te = TestEnv::default();
+    let op1 = Address::generate(&te.env);
+    let op2 = Address::generate(&te.env);
+    let start = 40_000u64;
+
+    te.env.ledger().with_mut(|li| li.timestamp = start);
+    te.client.set_operator(&te.admin, &op1);
+
+    te.env.ledger().with_mut(|li| {
+        li.timestamp = start + crate::admin::CONFIG_COOLDOWN_SECS - 1
+    });
+    let result = te.client.try_set_operator(&te.admin, &op2);
+    assert_eq!(result, Err(Ok(Error::CooldownActive)));
+    assert_eq!(
+        te.client.get_operator(),
+        Some(op1),
+        "previous operator must remain configured after a cooldown-rejected replacement"
+    );
+}
+
+#[test]
+fn set_operator_replacement_at_exact_cooldown_boundary_succeeds() {
+    let te = TestEnv::default();
+    let op1 = Address::generate(&te.env);
+    let op2 = Address::generate(&te.env);
+    let start = 60_000u64;
+
+    te.env.ledger().with_mut(|li| li.timestamp = start);
+    te.client.set_operator(&te.admin, &op1);
+
+    te.env.ledger().with_mut(|li| {
+        li.timestamp = start + crate::admin::CONFIG_COOLDOWN_SECS
+    });
+    te.client.set_operator(&te.admin, &op2);
+    assert_eq!(te.client.get_operator(), Some(op2));
+}
+
+#[test]
+fn set_operator_unauthorized_callers_leave_state_unchanged() {
+    let te = TestEnv::default();
+    let operator = Address::generate(&te.env);
+    let stranger = Address::generate(&te.env);
+    let new_op = Address::generate(&te.env);
+
+    // Uninitialized: no operator configured yet.
+    assert_eq!(te.client.get_operator(), None);
+    assert!(te.client.try_set_operator(&stranger, &new_op).is_err());
+    assert_eq!(te.client.get_operator(), None);
+
+    // Configured: stranger and the current operator are both rejected.
+    te.client.set_operator(&te.admin, &operator);
+    te.env.ledger().with_mut(|li| {
+        li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
+    });
+
+    assert!(te.client.try_set_operator(&stranger, &new_op).is_err());
+    assert_eq!(te.client.get_operator(), Some(operator.clone()));
+
+    assert!(te.client.try_set_operator(&operator, &new_op).is_err());
+    assert_eq!(
+        te.client.get_operator(),
+        Some(operator),
+        "operator must not be able to escalate to set_operator"
+    );
+}
+
+#[test]
+fn set_operator_stale_admin_after_rotation_preserves_operator() {
+    let te = TestEnv::default();
+    let new_admin = Address::generate(&te.env);
+    let operator = Address::generate(&te.env);
+    let another_op = Address::generate(&te.env);
+
+    te.client.set_operator(&te.admin, &operator);
+    te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+
+    let result = te.client.try_set_operator(&te.admin, &another_op);
+    assert!(result.is_err(), "old admin should not be able to set operator after rotation");
+    assert_eq!(
+        te.client.get_operator(),
+        Some(operator),
+        "stale admin rejection must not alter the stored operator"
+    );
+}
+
+#[test]
+fn set_operator_rejected_calls_emit_no_operator_set_event() {
+    let te = TestEnv::default();
+    let stranger = Address::generate(&te.env);
+    let operator = Address::generate(&te.env);
+    let contract_addr = te.client.address.clone();
+
+    let before = te.env.events().all().len();
+
+    assert!(te.client.try_set_operator(&stranger, &operator).is_err());
+    assert_eq!(
+        te.client.try_set_operator(&te.admin, &contract_addr),
+        Err(Ok(Error::InvalidInput))
+    );
+
+    assert_eq!(
+        te.env.events().all().len(),
+        before,
+        "rejected set_operator calls must not emit events"
+    );
+    assert_eq!(te.client.get_operator(), None);
+}
+
+#[test]
+fn set_operator_event_carries_expected_schema_version() {
+    let te = TestEnv::default();
+    let operator = Address::generate(&te.env);
+
+    te.env.ledger().with_mut(|li| li.timestamp = 4_242);
+    te.client.set_operator(&te.admin, &operator);
+
+    let events = te.env.events().all();
+    let last = events.last().expect("no events");
+    let payload: OperatorSetEvent = last.2.into_val(&te.env);
+    assert_eq!(payload.admin, te.admin);
+    assert_eq!(payload.operator, operator);
+    assert_eq!(payload.timestamp, 4_242);
+    assert_eq!(
+        payload.schema_version,
+        crate::types::EVENT_SCHEMA_VERSION,
+        "set_operator event must carry the current event schema version"
+    );
 }
 
 // ── remove_operator ───────────────────────────────────────────────────────────

@@ -700,3 +700,287 @@ fn expired_coupon_cannot_be_redeemed_after_repeated_attempts() {
     let coupon = client.get_coupon(&code).unwrap();
     assert_eq!(coupon.expires_at, expires_at);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Adversarial coverage for `apply_discount_at_charge`
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Seeds a subscription with a bound coupon and returns the subscription id.
+fn setup_bound_coupon(
+    env: &Env,
+    client: &SubscriptionVaultClient<'static>,
+    merchant: &Address,
+    subscriber: &Address,
+    token: &Address,
+    code: &Symbol,
+    percent_off_bps: u32,
+    fixed_off: i128,
+    expires_at: u64,
+) -> u32 {
+    client.mock_all_auths().create_coupon(
+        merchant,
+        code,
+        token,
+        &percent_off_bps,
+        &fixed_off,
+        &0,
+        &expires_at,
+    );
+    let sub_id = client.mock_all_auths().create_subscription(
+        subscriber,
+        merchant,
+        &1000,
+        &86400,
+        &false,
+        &None::<i128>,
+        &None::<u64>,
+        &None::<u32>,
+        &None::<soroban_sdk::Symbol>,
+    );
+    client
+        .mock_all_auths()
+        .apply_coupon(subscriber, &sub_id, code);
+    sub_id
+}
+
+#[test]
+fn apply_discount_at_charge_valid_call_matches_compute_discount_and_is_read_only() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_VALID");
+
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 100, 0,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let sub_before = client.get_subscription(&sub_id);
+
+    let gross: i128 = 1000;
+    let expected = crate::coupon::compute_discount(gross, &coupon_before);
+    assert_eq!(expected, 300);
+
+    let discount = client.apply_discount_at_charge(
+        &env,
+        &sub_id,
+        &env.ledger().timestamp(),
+        &token,
+        &gross,
+    );
+    assert_eq!(discount, expected);
+
+    // Read-only charge-time path must not mutate coupon or subscription storage.
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+    assert_eq!(client.get_subscription(&sub_id), sub_before);
+}
+
+#[test]
+fn apply_discount_at_charge_boundary_gross_values() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_GROSS");
+
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, 0,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let sub_before = client.get_subscription(&sub_id);
+    let now = env.ledger().timestamp();
+
+    // Zero gross yields zero discount.
+    assert_eq!(
+        client.apply_discount_at_charge(&env, &sub_id, &now, &token, &0),
+        0
+    );
+
+    // One unit gross: 20% of 1 rounds down to 0.
+    assert_eq!(
+        client.apply_discount_at_charge(&env, &sub_id, &now, &token, &1),
+        0
+    );
+
+    // i128::MAX gross must not overflow and must clamp to gross.
+    let max_discount = client.apply_discount_at_charge(&env, &sub_id, &now, &token, &i128::MAX);
+    assert!(max_discount >= 0 && max_discount <= i128::MAX);
+
+    // Negative gross is rejected deterministically.
+    let res = client.try_apply_discount_at_charge(&env, &sub_id, &now, &token, &-1);
+    assert!(res.is_err(), "negative gross must be rejected");
+
+    // State unchanged after rejected call.
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+    assert_eq!(client.get_subscription(&sub_id), sub_before);
+}
+
+#[test]
+fn apply_discount_at_charge_expiry_boundaries() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_EXPIRY");
+
+    env.ledger().set_timestamp(1_000);
+    let expires_at = 1_100;
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, expires_at,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let sub_before = client.get_subscription(&sub_id);
+
+    // now < expires_at -> Ok
+    let ok = client.try_apply_discount_at_charge(&env, &sub_id, &(expires_at - 1), &token, &1000);
+    assert!(ok.is_ok());
+
+    // now == expires_at -> CouponExpired
+    let at_expiry =
+        client.try_apply_discount_at_charge(&env, &sub_id, &expires_at, &token, &1000);
+    assert_eq!(
+        at_expiry.err().unwrap().unwrap().to_code(),
+        Error::CouponExpired.to_code()
+    );
+
+    // now > expires_at -> CouponExpired
+    let after_expiry =
+        client.try_apply_discount_at_charge(&env, &sub_id, &(expires_at + 1), &token, &1000);
+    assert_eq!(
+        after_expiry.err().unwrap().unwrap().to_code(),
+        Error::CouponExpired.to_code()
+    );
+
+    // u64::MAX -> CouponExpired
+    let max_now =
+        client.try_apply_discount_at_charge(&env, &sub_id, &u64::MAX, &token, &1000);
+    assert_eq!(
+        max_now.err().unwrap().unwrap().to_code(),
+        Error::CouponExpired.to_code()
+    );
+
+    // State unchanged after rejected calls.
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+    assert_eq!(client.get_subscription(&sub_id), sub_before);
+}
+
+#[test]
+fn apply_discount_at_charge_never_expiring_coupon_accepts_u64_max_now() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_NEVER_EXP");
+
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, 0,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let discount =
+        client.apply_discount_at_charge(&env, &sub_id, &u64::MAX, &token, &1000);
+    assert_eq!(discount, 200);
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+}
+
+#[test]
+fn apply_discount_at_charge_unknown_subscription_ids() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_UNKNOWN_SUB");
+
+    let _sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, 0,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let now = env.ledger().timestamp();
+
+    for unknown_id in [0u32, 999u32, u32::MAX] {
+        let res =
+            client.try_apply_discount_at_charge(&env, &unknown_id, &now, &token, &1000);
+        assert!(
+            res.is_err(),
+            "unknown subscription id {unknown_id} must be rejected"
+        );
+    }
+
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+}
+
+#[test]
+fn apply_discount_at_charge_token_mismatch_rejected_without_state_change() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let wrong_token = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_TOKEN_MISMATCH");
+
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, 0,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let sub_before = client.get_subscription(&sub_id);
+    let now = env.ledger().timestamp();
+
+    let res =
+        client.try_apply_discount_at_charge(&env, &sub_id, &now, &wrong_token, &1000);
+    assert_eq!(
+        res.err().unwrap().unwrap().to_code(),
+        Error::CouponTokenMismatch.to_code()
+    );
+
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+    assert_eq!(client.get_subscription(&sub_id), sub_before);
+}
+
+#[test]
+fn apply_discount_at_charge_revoked_coupon_rejected_without_state_change() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_REVOKED");
+
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, 0,
+    );
+
+    client.mock_all_auths().revoke_coupon(&merchant, &code);
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let sub_before = client.get_subscription(&sub_id);
+    let now = env.ledger().timestamp();
+
+    let res = client.try_apply_discount_at_charge(&env, &sub_id, &now, &token, &1000);
+    assert_eq!(
+        res.err().unwrap().unwrap().to_code(),
+        Error::CouponRevoked.to_code()
+    );
+
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+    assert_eq!(client.get_subscription(&sub_id), sub_before);
+}
+
+#[test]
+fn apply_discount_at_charge_unauthorized_caller_rejected_without_state_change() {
+    let (env, client, _admin, token) = setup();
+    let merchant = Address::generate(&env);
+    let subscriber = Address::generate(&env);
+    let code = Symbol::new(&env, "CHARGE_UNAUTH");
+
+    let sub_id = setup_bound_coupon(
+        &env, &client, &merchant, &subscriber, &token, &code, 2000, 0, 0,
+    );
+
+    let coupon_before = client.get_coupon(&code).unwrap();
+    let sub_before = client.get_subscription(&sub_id);
+    let now = env.ledger().timestamp();
+
+    // Without mocked auths, a caller that is not authorized must be rejected.
+    let res = client.try_apply_discount_at_charge(&env, &sub_id, &now, &token, &1000);
+    assert!(res.is_err(), "unauthorized caller must be rejected");
+
+    assert_eq!(client.get_coupon(&code).unwrap(), coupon_before);
+    assert_eq!(client.get_subscription(&sub_id), sub_before);
+}
